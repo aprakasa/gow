@@ -179,6 +179,14 @@ func RunUpdate(cfg CLIConfig, sf SiteFlags, domain string, d Deps) error {
 	if err := m.Update(d.Ctx, domain, sf.PHP, preset, custom, sf.Isolate); err != nil {
 		return err
 	}
+	if sf.Isolate {
+		// The site now has a dedicated user its cron can run as.
+		if s, ok := m.Store().Find(domain); ok {
+			if err := migrateCronFiles(d.Stderr, []state.Site{s}, cfg.WebRoot); err != nil {
+				return err
+			}
+		}
+	}
 	fmt.Fprintf(d.Stdout, "Site %s updated.\n", domain)
 	return nil
 }
@@ -430,7 +438,10 @@ func RunReconcile(cfg CLIConfig, d Deps) error {
 		return err
 	}
 	defer m.Close() //nolint:errcheck // lock release; Close always returns nil
-	return m.Reconcile(d.Ctx)
+	if err := m.Reconcile(d.Ctx); err != nil {
+		return err
+	}
+	return migrateCronFiles(d.Stderr, m.Store().Sites(), cfg.WebRoot)
 }
 
 // RunStatus shows current allocations and resource headroom.

@@ -13,6 +13,7 @@ import (
 	"github.com/aprakasa/gow/internal/dbsql"
 	"github.com/aprakasa/gow/internal/site"
 	"github.com/aprakasa/gow/internal/stack"
+	"github.com/aprakasa/gow/internal/state"
 )
 
 var wpConfigPasswordRE = regexp.MustCompile(`(?m)^\s*define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"][^'"]*['"]\s*\)\s*;`)
@@ -31,27 +32,78 @@ func writeWPConfigPasswordDirect(docRoot, pass string) error {
 // cronDir is the system cron drop-in directory. Overridden in tests.
 var cronDir = "/etc/cron.d"
 
-// writeCronFile creates /etc/cron.d/gow-<domain> with a WP cron event runner.
-func writeCronFile(domain, docRoot string) error {
-	path := filepath.Join(cronDir, "gow-"+domain)
+// cronFilePath returns the per-site cron drop-in path. Debian's cron silently
+// ignores /etc/cron.d entries whose name contains a dot, so dots become
+// underscores. Underscores are not valid in domains, which keeps names unique.
+func cronFilePath(domain string) string {
+	return filepath.Join(cronDir, "gow-"+strings.ReplaceAll(domain, ".", "_"))
+}
+
+// legacyCronFilePath returns the path used by older releases. Those entries
+// ran WP-CLI as root and, because of the dots, were never picked up by cron.
+func legacyCronFilePath(domain string) string {
+	return filepath.Join(cronDir, "gow-"+domain)
+}
+
+// writeCronFile installs a WP cron event runner for the site and removes any
+// legacy entry. The job runs as unixUser, never root: WP-CLI executes the
+// site's own PHP, so running it as root would let a compromised site take over
+// the server.
+//
+// HOME points at the site root because site users have no home directory; it is
+// owned by the site user and sits outside the served htdocs.
+func writeCronFile(domain, webRoot, unixUser string) error {
+	if unixUser == "" || unixUser == "root" {
+		return fmt.Errorf("write cron %s: site has no dedicated system user", domain)
+	}
+	siteRoot := filepath.Join(webRoot, domain)
 	content := fmt.Sprintf(
-		"*/5 * * * * root cd %s && %s cron event run --due-now --allow-root >/dev/null 2>&1\n",
-		docRoot, stack.WPCLIBinPath,
+		"HOME=%s\n*/5 * * * * %s cd %s && %s cron event run --due-now >/dev/null 2>&1\n",
+		siteRoot, unixUser, filepath.Join(siteRoot, "htdocs"), stack.WPCLIBinPath,
 	)
 	if err := os.MkdirAll(cronDir, 0o755); err != nil { //nolint:gosec // cron.d must be world-readable
 		return fmt.Errorf("create %s: %w", cronDir, err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil { //nolint:gosec // cron entry, not secret
+	if err := os.WriteFile(cronFilePath(domain), []byte(content), 0o644); err != nil { //nolint:gosec // cron entry, not secret
 		return fmt.Errorf("write cron %s: %w", domain, err)
+	}
+	return removeIfExists(legacyCronFilePath(domain))
+}
+
+// removeCronFile removes the per-site cron entry, including the legacy one.
+// Tolerates already-gone files.
+func removeCronFile(domain string) error {
+	return errors.Join(
+		removeIfExists(cronFilePath(domain)),
+		removeIfExists(legacyCronFilePath(domain)),
+	)
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove cron: %w", err)
 	}
 	return nil
 }
 
-// removeCronFile removes the per-site cron entry. Tolerates already-gone files.
-func removeCronFile(domain string) error {
-	path := filepath.Join(cronDir, "gow-"+domain)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove cron %s: %w", domain, err)
+// migrateCronFiles replaces legacy root cron entries with per-user ones. Sites
+// without a dedicated user are skipped with a warning, since there is no
+// unprivileged account to run their cron as.
+func migrateCronFiles(w io.Writer, sites []state.Site, webRoot string) error {
+	for _, s := range sites {
+		if _, err := os.Stat(legacyCronFilePath(s.Name)); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("stat cron %s: %w", s.Name, err)
+		}
+		if s.UnixUser == "" {
+			fmt.Fprintf(w, "  warning: WP cron for %s is inactive; run: gow site update %s --isolate\n", s.Name, s.Name)
+			continue
+		}
+		if err := writeCronFile(s.Name, webRoot, s.UnixUser); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -291,7 +343,7 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 		fmt.Fprintln(w, " OK")
 	}
 
-	if err := writeCronFile(domain, docRoot); err != nil {
+	if err := writeCronFile(domain, webRoot, unixUser); err != nil {
 		return err
 	}
 
