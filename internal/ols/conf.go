@@ -37,42 +37,52 @@ func (c *httpdConf) save() error {
 	return nil
 }
 
-// findBlock locates a top-level block by its exact opening header (e.g.
-// "listener SSL {" or "virtualHost blog.test {") and returns the byte range
-// [start, end) covering header through closing brace. Returns -1, -1 when
-// the header is not present.
 // findBlock locates a top-level block by its opening header (e.g.
-// "listener Default {"). It tolerates variable whitespace between the header
-// name and the opening brace — OLS sometimes omits the space (e.g.
-// "listener Default{").
+// "listener Default {") and returns the byte range [start, end) covering
+// header through closing brace, or -1, -1 when absent. It tolerates variable
+// whitespace between the header name and the opening brace — OLS sometimes
+// omits the space (e.g. "listener Default{").
 func (c *httpdConf) findBlock(header string) (int, int) {
-	// Strip trailing " {" to get the search prefix; match flexibly.
+	return c.findBlockFrom(header, 0)
+}
+
+// findBlockFrom is findBlock starting at byte offset from. Headers that merely
+// start with the same text are skipped: looking for "virtualHost example.com"
+// must not stop at "virtualHost example.com.au".
+func (c *httpdConf) findBlockFrom(header string, from int) (int, int) {
 	prefix := strings.TrimRight(header, " {")
-	idx := strings.Index(c.content, prefix)
-	if idx < 0 {
-		return -1, -1
+	for {
+		rel := strings.Index(c.content[from:], prefix)
+		if rel < 0 {
+			return -1, -1
+		}
+		idx := from + rel
+		pos := idx + len(prefix)
+		for pos < len(c.content) && (c.content[pos] == ' ' || c.content[pos] == '\t') {
+			pos++
+		}
+		if pos < len(c.content) && c.content[pos] == '{' {
+			return idx, c.blockEnd(pos)
+		}
+		from = idx + len(prefix)
 	}
-	// Skip optional whitespace to the opening brace.
-	pos := idx + len(prefix)
-	for pos < len(c.content) && (c.content[pos] == ' ' || c.content[pos] == '\t') {
-		pos++
-	}
-	if pos >= len(c.content) || c.content[pos] != '{' {
-		return -1, -1
-	}
+}
+
+// blockEnd returns the offset just past the brace closing the one at open.
+func (c *httpdConf) blockEnd(open int) int {
 	depth := 0
-	for i := idx; i < len(c.content); i++ {
+	for i := open; i < len(c.content); i++ {
 		switch c.content[i] {
 		case '{':
 			depth++
 		case '}':
 			depth--
 			if depth == 0 {
-				return idx, i + 1
+				return i + 1
 			}
 		}
 	}
-	return idx, len(c.content)
+	return len(c.content)
 }
 
 // blockContains reports whether needle appears between the named block's
@@ -114,20 +124,26 @@ func (c *httpdConf) removeLineInBlock(header, line string) {
 	c.dirty = true
 }
 
-// removeBlock removes the entire block with the given header, including its
-// opening and closing braces.
+// removeBlock removes every block with the given header, including the opening
+// and closing braces. Older releases could append duplicates.
 func (c *httpdConf) removeBlock(header string) {
-	s, e := c.findBlock(header)
-	if s < 0 {
-		return
+	c.removeBlocksFrom(header, 0)
+}
+
+func (c *httpdConf) removeBlocksFrom(header string, from int) {
+	for {
+		s, e := c.findBlockFrom(header, from)
+		if s < 0 {
+			return
+		}
+		// Also strip one trailing newline so the file doesn't accumulate blanks
+		// across register/unregister cycles.
+		if e < len(c.content) && c.content[e] == '\n' {
+			e++
+		}
+		c.content = c.content[:s] + c.content[e:]
+		c.dirty = true
 	}
-	// Also strip one trailing newline so the file doesn't accumulate blanks
-	// across register/unregister cycles.
-	if e < len(c.content) && c.content[e] == '\n' {
-		e++
-	}
-	c.content = c.content[:s] + c.content[e:]
-	c.dirty = true
 }
 
 // append adds text to the end of the configuration.
@@ -144,10 +160,12 @@ func vhostMapLine(site string) string {
 	return vhostMapIndent + "map                      " + site + " " + site + "\n"
 }
 
-// ensureVHostBlock appends a virtualHost block for the site if missing.
+// ensureVHostBlock makes sure the site has exactly one virtualHost block.
 func (c *httpdConf) ensureVHostBlock(siteName, vhRoot, configFile string) {
 	header := "virtualHost " + siteName + " {"
-	if s, _ := c.findBlock(header); s >= 0 {
+	if _, end := c.findBlock(header); end >= 0 {
+		// Clean up duplicates appended by older releases.
+		c.removeBlocksFrom(header, end)
 		return
 	}
 	block := fmt.Sprintf("\nvirtualHost %s {\n"+
