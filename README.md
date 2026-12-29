@@ -145,7 +145,7 @@ gow metrics
 | `business` | 384 MB | 192 MB | High-traffic site |
 | `woocommerce` | 512 MB | 256 MB | WooCommerce store |
 | `heavy` | 768 MB | 384 MB | Large multisite |
-| `custom` | user-defined | user-defined | Full control (`--memory` and `--workers`) |
+| `custom` | user-defined | user-defined | Full control (`--php-memory` and `--worker-budget`) |
 
 Workers are auto-sized from server RAM and CPU. Override defaults with `/etc/gow/policy.yaml`.
 
