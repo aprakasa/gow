@@ -47,8 +47,11 @@ func RunRestore(cfg CLIConfig, domain, archivePath string, d Deps) error {
 	if err := m.Restore(d.Ctx, domain, archivePath); err != nil {
 		return err
 	}
-	if err := writeCronFile(domain, filepath.Join(cfg.WebRoot, domain, "htdocs")); err != nil {
-		return err
+	// Only WordPress sites have WP-CLI cron events to run.
+	if s, ok := m.Store().Find(domain); ok && s.Type == "wp" {
+		if err := writeCronFile(domain, cfg.WebRoot, s.UnixUser); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(d.Stdout, "Site %s restored successfully.\n", domain)
 	return nil
@@ -71,7 +74,8 @@ func RunClone(cfg CLIConfig, src, dst string, d Deps) error {
 	if err := m.Clone(d.Ctx, src, dst); err != nil {
 		return err
 	}
-	if err := writeCronFile(dst, filepath.Join(cfg.WebRoot, dst, "htdocs")); err != nil {
+	dstSite, _ := m.Store().Find(dst)
+	if err := writeCronFile(dst, cfg.WebRoot, dstSite.UnixUser); err != nil {
 		return err
 	}
 	fmt.Fprintf(d.Stdout, "Site %s cloned to %s successfully.\n", src, dst)

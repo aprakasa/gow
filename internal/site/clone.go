@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/aprakasa/gow/internal/dbsql"
-	"github.com/aprakasa/gow/internal/stack"
 )
 
 // Clone creates a new site that is a copy of src at dst. The source must be
@@ -29,7 +28,7 @@ func (m *Manager) Clone(ctx context.Context, src, dst string) error {
 	}
 
 	// Create destination infrastructure.
-	if err := m.Create(ctx, dst, srcSite.Type, srcSite.PHPVersion, srcSite.Preset, srcSite.CacheMode, srcSite.Multisite, srcSite.CustomPreset); err != nil {
+	if err := m.Create(ctx, dst, siteType(srcSite), srcSite.PHPVersion, srcSite.Preset, srcSite.CacheMode, srcSite.Multisite, srcSite.CustomPreset); err != nil {
 		return fmt.Errorf("site: clone %s → %s: create dest: %w", src, dst, err)
 	}
 
@@ -53,6 +52,13 @@ func (m *Manager) Clone(ctx context.Context, src, dst string) error {
 		return fmt.Errorf("site: clone %s → %s: copy htdocs: %w", src, dst, err)
 	}
 
+	// The copy still belongs to the source site's user. Hand it over before
+	// WP-CLI runs as the destination's user.
+	dstSite, _ := m.store.Find(dst)
+	if err := m.runner.Run(ctx, "chown", "-R", dstSite.UnixUser+":"+dstSite.UnixUser, filepath.Join(m.webRoot, dst)); err != nil {
+		return fmt.Errorf("site: clone %s → %s: chown: %w", src, dst, err)
+	}
+
 	// Dump source database.
 	srcDB := dbsql.DBName(src)
 	dumpOut, err := m.runner.Output(ctx, "mariadb-dump", srcDB)
@@ -73,20 +79,10 @@ func (m *Manager) Clone(ctx context.Context, src, dst string) error {
 	// Create destination database.
 	dstDB := dbsql.DBName(dst)
 	dbPass := dbsql.Password(20)
-	qDB, err := dbsql.QuoteIdent(dstDB)
+	sql, err := dbsql.ProvisionSQL(dst, dbPass)
 	if err != nil {
 		return fmt.Errorf("site: clone %s → %s: %w", src, dst, err)
 	}
-	qUser, err := dbsql.QuoteIdent(dstDB)
-	if err != nil {
-		return fmt.Errorf("site: clone %s → %s: %w", src, dst, err)
-	}
-	qPass := dbsql.Escape(dbPass)
-
-	sql := fmt.Sprintf(
-		"CREATE DATABASE IF NOT EXISTS %s; CREATE USER IF NOT EXISTS %s@'localhost' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost'; FLUSH PRIVILEGES;",
-		qDB, qUser, qPass, qDB, qUser,
-	)
 	if err := m.runner.Stream(ctx, strings.NewReader(sql), io.Discard, io.Discard, "mariadb"); err != nil {
 		return fmt.Errorf("site: clone %s → %s: create db: %w", src, dst, err)
 	}
@@ -99,10 +95,10 @@ func (m *Manager) Clone(ctx context.Context, src, dst string) error {
 	// Rewrite wp-config.php DB credentials. DB_NAME/DB_USER go through wp-cli
 	// (they are not secrets). DB_PASSWORD is written directly to avoid argv
 	// exposure via /proc/<pid>/cmdline while wp-cli runs.
-	if err := m.runner.Run(ctx, stack.WPCLIBinPath, "config", "set", "DB_NAME", dstDB, "--path="+dstDocRoot, "--allow-root"); err != nil {
+	if err := m.runWP(ctx, dstSite, "config", "set", "DB_NAME", dstDB); err != nil {
 		return fmt.Errorf("site: clone %s → %s: set DB_NAME: %w", src, dst, err)
 	}
-	if err := m.runner.Run(ctx, stack.WPCLIBinPath, "config", "set", "DB_USER", dstDB, "--path="+dstDocRoot, "--allow-root"); err != nil {
+	if err := m.runWP(ctx, dstSite, "config", "set", "DB_USER", dstDB); err != nil {
 		return fmt.Errorf("site: clone %s → %s: set DB_USER: %w", src, dst, err)
 	}
 	if err := writeWPConfigPassword(dstDocRoot, dbPass); err != nil {
@@ -110,14 +106,8 @@ func (m *Manager) Clone(ctx context.Context, src, dst string) error {
 	}
 
 	// Search-replace domain references.
-	if err := m.runner.Run(ctx, stack.WPCLIBinPath, "search-replace", src, dst, "--all-tables", "--path="+dstDocRoot, "--allow-root"); err != nil {
+	if err := m.runWP(ctx, dstSite, "search-replace", src, dst, "--all-tables"); err != nil {
 		return fmt.Errorf("site: clone %s → %s: search-replace: %w", src, dst, err)
-	}
-
-	// Fix ownership.
-	dstSite, _ := m.store.Find(dst)
-	if dstSite.UnixUser != "" {
-		_ = m.runner.Run(ctx, "chown", "-R", dstSite.UnixUser+":"+dstSite.UnixUser, filepath.Join(m.webRoot, dst))
 	}
 
 	committed = true

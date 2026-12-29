@@ -8,6 +8,20 @@ import (
 	"strings"
 )
 
+// EnsureCertbotDNSPlugin installs the certbot plugin for a DNS provider when it
+// is missing. Plugins are installed on demand because only DNS-01 needs them.
+func EnsureCertbotDNSPlugin(ctx context.Context, r Runner, provider string) error {
+	pkg := "python3-certbot-dns-" + provider
+	out, err := r.Output(ctx, "dpkg-query", "-W", "-f", "${Status}", pkg)
+	if err == nil && strings.Contains(out, "install ok installed") {
+		return nil
+	}
+	if err := r.Run(ctx, "apt-get", "install", "-y", pkg); err != nil {
+		return fmt.Errorf("install %s: %w", pkg, err)
+	}
+	return nil
+}
+
 // Certbot returns the certbot stack component.
 func Certbot() Component {
 	return Component{

@@ -76,6 +76,37 @@ func TestBackup_WP_Success(t *testing.T) {
 	}
 }
 
+func TestBackup_ArchiveIsPrivate(t *testing.T) {
+	m, dir := setupManagerWithRunner(t, &recordingRunner{})
+	if err := os.MkdirAll(filepath.Join(dir, "www", "static.test", "htdocs"), 0o755); err != nil { //nolint:gosec // test dir
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := m.store.Add(state.Site{Name: "static.test", Type: "html"}); err != nil {
+		t.Fatalf("store.Add: %v", err)
+	}
+	orig := BackupDir
+	BackupDir = filepath.Join(dir, "backups")
+	t.Cleanup(func() { BackupDir = orig })
+	// Older installers created the directory world-readable.
+	if err := os.Mkdir(BackupDir, 0o755); err != nil { //nolint:gosec // test dir
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	path, err := m.Backup(context.Background(), "static.test")
+	if err != nil {
+		t.Fatalf("Backup() = %v", err)
+	}
+	for p, want := range map[string]os.FileMode{BackupDir: 0o700, path: 0o600} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s mode = %o, want %o", p, got, want)
+		}
+	}
+}
+
 func TestBackup_HTML_NoDBDump(t *testing.T) {
 	ctx := context.Background()
 	rr := &recordingRunner{}

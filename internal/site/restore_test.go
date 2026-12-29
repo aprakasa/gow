@@ -54,6 +54,9 @@ func TestRestore_WP_Success(t *testing.T) {
 		t.Errorf("PHPVersion = %q, want 83", s.PHPVersion)
 	}
 
+	assertNoRootWP(t, rr.commands, "site-new-test")
+	assertChownBeforeWP(t, rr.commands)
+
 	// Verify command sequence: mariadb create (via stdin), mariadb import,
 	// wp config set x3, wp search-replace.
 	var sawCreateDB, sawImportDB, sawSearchReplace bool

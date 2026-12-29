@@ -241,3 +241,33 @@ func TestRegisterVHost_MultipleSites(t *testing.T) {
 		}
 	}
 }
+
+func TestVHostBlock_DomainSharingPrefix(t *testing.T) {
+	c := &httpdConf{content: "listener Default {\n}\n"}
+	count := func(site string) int { return strings.Count(c.content, "virtualHost "+site+" {") }
+
+	for range 3 {
+		c.ensureVHostBlock("example.com.au", "/au", "au.conf")
+		c.ensureVHostBlock("example.com", "/com", "com.conf")
+	}
+	if n := count("example.com"); n != 1 {
+		t.Errorf("example.com has %d blocks, want 1", n)
+	}
+
+	// Duplicates left by older releases are cleaned up.
+	dup := "\nvirtualHost example.com {\n    vhRoot /com\n}\n"
+	c.append(dup + dup)
+	c.ensureVHostBlock("example.com", "/com", "com.conf")
+	if n := count("example.com"); n != 1 {
+		t.Errorf("after cleanup example.com has %d blocks, want 1", n)
+	}
+
+	c.append(dup)
+	c.removeBlock("virtualHost example.com {")
+	if n := count("example.com"); n != 0 {
+		t.Errorf("after removal example.com has %d blocks, want 0", n)
+	}
+	if n := count("example.com.au"); n != 1 {
+		t.Errorf("example.com.au has %d blocks, want 1", n)
+	}
+}

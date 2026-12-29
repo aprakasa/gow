@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -428,13 +429,13 @@ func TestConfigureObjectCache_CallsWPEvalAndCP(t *testing.T) {
 	r := &testmock.LoggingRunner{}
 	docRoot := "/var/www/example.com/htdocs"
 
-	if err := configureObjectCache(context.Background(), r, docRoot, "", ""); err != nil {
+	if err := configureObjectCache(context.Background(), r, "site-example-com", "/var/www/example.com", "", ""); err != nil {
 		t.Fatalf("configureObjectCache() = %v", err)
 	}
 
 	foundOptionUpdate, foundEval, foundCP := false, false, false
 	for _, c := range r.Calls {
-		if c.Name == stack.WPCLIBinPath {
+		if wpArgs(c.Name, c.Args) != nil {
 			hasPath := false
 			for _, a := range c.Args {
 				if strings.Contains(a, "--path="+docRoot) {
@@ -517,33 +518,65 @@ func redirectCronDir(t *testing.T) string {
 	return tmp
 }
 
-func TestWriteCronFile_Content(t *testing.T) {
+func TestWriteCronFile_RunsAsSiteUser(t *testing.T) {
 	dir := redirectCronDir(t)
 
-	if err := writeCronFile("example.com", "/var/www/example.com/htdocs"); err != nil {
+	if err := writeCronFile("example.com", "/var/www", "site-example-com"); err != nil {
 		t.Fatalf("writeCronFile: %v", err)
 	}
 
-	data, err := os.ReadFile(filepath.Join(dir, "gow-example.com")) //nolint:gosec // test
+	data, err := os.ReadFile(filepath.Join(dir, "gow-example_com")) //nolint:gosec // test
 	if err != nil {
 		t.Fatalf("read cron file: %v", err)
 	}
-	got := string(data)
+	want := "HOME=/var/www/example.com\n" +
+		"*/5 * * * * site-example-com cd /var/www/example.com/htdocs && " +
+		"/usr/local/bin/wp cron event run --due-now >/dev/null 2>&1\n"
+	if got := string(data); got != want {
+		t.Errorf("cron file =\n%s\nwant\n%s", got, want)
+	}
+}
 
-	for _, want := range []string{
-		"*/5 * * * * root",
-		"cd /var/www/example.com/htdocs",
-		"cron event run --due-now",
-		"--allow-root",
-		">/dev/null 2>&1",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("cron file should contain %q, got:\n%s", want, got)
+func TestWriteCronFile_RejectsRootAndMissingUser(t *testing.T) {
+	dir := redirectCronDir(t)
+	for _, user := range []string{"", "root"} {
+		if err := writeCronFile("example.com", "/var/www", user); err == nil {
+			t.Errorf("writeCronFile with user %q: want error", user)
 		}
 	}
-	if !strings.HasSuffix(got, "\n") {
-		t.Error("cron file should end with newline")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read cron dir: %v", err)
 	}
+	if len(entries) != 0 {
+		t.Errorf("no cron file should be written, got %v", entries)
+	}
+}
+
+// Debian's cron ignores /etc/cron.d files unless the name is made up solely of
+// letters, digits, underscores, and hyphens.
+func TestCronFilePath_AcceptedByCron(t *testing.T) {
+	valid := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	seen := map[string]string{}
+	for _, domain := range []string{"example.com", "a.b.com", "a-b.com", "shop.example.co.id"} {
+		name := filepath.Base(cronFilePath(domain))
+		if !valid.MatchString(name) {
+			t.Errorf("cron would ignore %q", name)
+		}
+		if other, dup := seen[name]; dup {
+			t.Errorf("%s and %s share cron file %q", domain, other, name)
+		}
+		seen[name] = domain
+	}
+}
+
+func writeLegacyCron(t *testing.T, dir, domain string) string {
+	t.Helper()
+	path := filepath.Join(dir, "gow-"+domain)
+	if err := os.WriteFile(path, []byte("*/5 * * * * root wp\n"), 0o644); err != nil { //nolint:gosec // test
+		t.Fatalf("write legacy cron: %v", err)
+	}
+	return path
 }
 
 func TestRemoveCronFile_Idempotent(t *testing.T) {
@@ -554,18 +587,83 @@ func TestRemoveCronFile_Idempotent(t *testing.T) {
 		t.Fatalf("removeCronFile on missing file: %v", err)
 	}
 
-	// Write then remove.
-	if err := writeCronFile("exists.test", "/var/www/exists.test/htdocs"); err != nil {
+	// Write both the current and legacy entries, then remove.
+	if err := writeCronFile("exists.test", "/var/www", "site-exists-test"); err != nil {
 		t.Fatalf("writeCronFile: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "gow-exists.test")); err != nil {
-		t.Fatalf("file should exist: %v", err)
-	}
+	writeLegacyCron(t, dir, "exists.test")
 	if err := removeCronFile("exists.test"); err != nil {
 		t.Fatalf("removeCronFile: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "gow-exists.test")); !os.IsNotExist(err) {
-		t.Error("file should be gone after remove")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read cron dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("cron files should be gone after remove, got %v", entries)
+	}
+}
+
+func TestRunReconcile_MigratesLegacyRootCron(t *testing.T) {
+	dir := redirectCronDir(t)
+	e := newTestEnv(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}, "old.test", e.deps); err != nil {
+		t.Fatalf("RunCreate: %v", err)
+	}
+	legacy := writeLegacyCron(t, dir, "old.test")
+
+	if err := RunReconcile(e.cfg, e.deps); err != nil {
+		t.Fatalf("RunReconcile: %v", err)
+	}
+
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Error("legacy root cron should be removed")
+	}
+	data, err := os.ReadFile(cronFilePath("old.test"))
+	if err != nil {
+		t.Fatalf("read migrated cron: %v", err)
+	}
+	if !strings.Contains(string(data), "* site-old-test cd ") {
+		t.Errorf("migrated cron should run as site user, got:\n%s", data)
+	}
+}
+
+func TestRunUpdate_IsolateMigratesLegacyCron(t *testing.T) {
+	dir := redirectCronDir(t)
+	e := newTestEnv(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}, "old.test", e.deps); err != nil {
+		t.Fatalf("RunCreate: %v", err)
+	}
+	store, err := e.deps.OpenStore(e.cfg.StateFile)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	// Simulate a site created before per-site users existed.
+	if err := store.Update("old.test", func(s *state.Site) { s.UnixUser = "" }); err != nil {
+		t.Fatalf("update store: %v", err)
+	}
+	legacy := writeLegacyCron(t, dir, "old.test")
+
+	var stderr bytes.Buffer
+	e.deps.Stderr = &stderr
+	if err := RunReconcile(e.cfg, e.deps); err != nil {
+		t.Fatalf("RunReconcile: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "gow site update old.test --isolate") {
+		t.Errorf("stderr = %q, want --isolate hint", stderr.String())
+	}
+	if _, err := os.Stat(cronFilePath("old.test")); !os.IsNotExist(err) {
+		t.Error("no cron should be written for a site without a user")
+	}
+
+	if err := RunUpdate(e.cfg, SiteFlags{Isolate: true}, "old.test", e.deps); err != nil {
+		t.Fatalf("RunUpdate: %v", err)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Error("legacy root cron should be removed")
+	}
+	if _, err := os.Stat(cronFilePath("old.test")); err != nil {
+		t.Errorf("cron should exist after isolate: %v", err)
 	}
 }
 
@@ -849,5 +947,106 @@ func TestRunCreate_ForceReplacesExistingSite(t *testing.T) {
 	}
 	if err := RunCreate(e.cfg, SiteFlags{SiteType: "html", Force: true}, "a.test", e.deps); err != nil {
 		t.Fatalf("--force create: %v", err)
+	}
+}
+
+func TestRunCreate_ForceDropsDatabase(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	var dropped []string
+	e.deps.DBCleanup = func(domain string) error {
+		dropped = append(dropped, domain)
+		return nil
+	}
+	sf := SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	sf.Force = true
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("--force create: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0] != "a.test" {
+		t.Errorf("dropped = %v, want [a.test]", dropped)
+	}
+}
+
+// An invalid request must be rejected before --force deletes anything.
+func TestRunCreate_ForceKeepsSiteOnInvalidRequest(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	sf := SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	sf.Force = true
+	sf.Preset = "nonexistent"
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err == nil {
+		t.Fatal("expected invalid preset to fail")
+	}
+	store, err := state.Open(e.cfg.StateFile)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close() //nolint:errcheck // test cleanup
+	if _, ok := store.Find("a.test"); !ok {
+		t.Error("existing site was deleted by an invalid --force request")
+	}
+}
+
+func TestRunStatus_CustomPresetAndHTML(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "html"}, "static.test", e.deps); err != nil {
+		t.Fatalf("create html: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := RunStatus(e.cfg, &buf, e.deps); err != nil {
+		t.Fatalf("RunStatus html only: %v", err)
+	}
+	if !strings.Contains(buf.String(), "No PHP sites") {
+		t.Errorf("html-only status = %q", buf.String())
+	}
+
+	sf := SiteFlags{SiteType: "wp", Preset: "custom", PHPMemory: 256, WorkerBudget: 128, PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "custom.test", e.deps); err != nil {
+		t.Fatalf("create custom: %v", err)
+	}
+	buf.Reset()
+	if err := RunStatus(e.cfg, &buf, e.deps); err != nil {
+		t.Fatalf("RunStatus: %v", err)
+	}
+	if !strings.Contains(buf.String(), "custom.test") || strings.Contains(buf.String(), "static.test") {
+		t.Errorf("status should list only the PHP site, got:\n%s", buf.String())
+	}
+}
+
+// lockProbeRunner reports whether the state lock was free while streaming.
+type lockProbeRunner struct {
+	testmock.NoopRunner
+	stateFile string
+	err       error
+}
+
+func (r *lockProbeRunner) Stream(context.Context, io.Reader, io.Writer, io.Writer, string, ...string) error {
+	s, err := state.OpenWithTimeout(r.stateFile, 0)
+	if err == nil {
+		_ = s.Close()
+	}
+	r.err = err
+	return nil
+}
+
+func TestLongRunningCommands_ReleaseStateLock(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}, "a.test", e.deps); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	probe := &lockProbeRunner{stateFile: e.cfg.StateFile, err: errors.New("Stream not called")}
+	e.deps.NewRunner = func() stack.Runner { return probe }
+
+	if err := RunLog(e.cfg, LogFlags{Follow: true}, "a.test", e.deps); err != nil || probe.err != nil {
+		t.Errorf("RunLog: err=%v, lock: %v", err, probe.err)
+	}
+	probe.err = errors.New("Stream not called")
+	if err := RunWP(e.cfg, "a.test", []string{"shell"}, e.deps); err != nil || probe.err != nil {
+		t.Errorf("RunWP: err=%v, lock: %v", err, probe.err)
 	}
 }

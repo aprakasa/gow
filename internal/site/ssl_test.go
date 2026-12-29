@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,13 +53,28 @@ func (r *recordingRunner) Stream(_ context.Context, stdin io.Reader, _, _ io.Wri
 // Verify recordingRunner satisfies stack.Runner at compile time.
 var _ stack.Runner = (*recordingRunner)(nil)
 
-// isWPCmd reports whether a recorded command invoked wp-cli, whether via bare
-// "wp" (legacy) or the pinned stack.WPCLIBinPath.
+// isWPCmd reports whether a recorded command invoked wp-cli.
 func isWPCmd(cmd []string) bool {
-	if len(cmd) == 0 {
-		return false
+	return slices.Contains(cmd, stack.WPCLIBinPath)
+}
+
+// assertNoRootWP fails if any recorded wp-cli call would run as root.
+func assertNoRootWP(t *testing.T, cmds [][]string, wantUser string) {
+	t.Helper()
+	seen := false
+	for _, cmd := range cmds {
+		if !isWPCmd(cmd) {
+			continue
+		}
+		seen = true
+		all := strings.Join(cmd, " ")
+		if !strings.Contains(all, "runuser -u "+wantUser+" -- ") || strings.Contains(all, "--allow-root") {
+			t.Errorf("wp-cli should run as %s, got: %s", wantUser, all)
+		}
 	}
-	return cmd[0] == "wp" || cmd[0] == stack.WPCLIBinPath
+	if !seen {
+		t.Error("no wp-cli call recorded")
+	}
 }
 
 // setupManagerWithRunner creates a Manager with a custom runner for tests that
@@ -99,6 +115,7 @@ func TestEnableSSL_Success(t *testing.T) {
 	if err := m.store.Add(state.Site{
 		Name:       "ssl.test",
 		Type:       "wp",
+		UnixUser:   "site-user",
 		PHPVersion: "83",
 		Preset:     "standard",
 	}); err != nil {
@@ -143,7 +160,7 @@ func TestEnableSSL_Success(t *testing.T) {
 
 	var forceSSLFound bool
 	for _, cmd := range rr.commands {
-		if len(cmd) > 0 && cmd[0] == "/usr/local/bin/wp" {
+		if isWPCmd(cmd) {
 			all := strings.Join(cmd, " ")
 			if strings.Contains(all, "FORCE_SSL_ADMIN") {
 				forceSSLFound = true
@@ -163,7 +180,7 @@ func TestEnableSSL_Staging(t *testing.T) {
 		t.Fatalf("mkdir htdocs: %v", err)
 	}
 
-	if err := m.store.Add(state.Site{Name: "ssl.test", Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "ssl.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -208,7 +225,7 @@ func seedSSLSite(t *testing.T, m *Manager, dir string) {
 	if err := os.MkdirAll(filepath.Join(dir, "www", sslTestSite, "htdocs"), 0o755); err != nil { //nolint:gosec // test dir
 		t.Fatalf("mkdir htdocs: %v", err)
 	}
-	if err := m.store.Add(state.Site{Name: sslTestSite, Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+	if err := m.store.Add(state.Site{Name: sslTestSite, Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 }
@@ -299,6 +316,13 @@ func TestEnableSSL_Wildcard_Cloudflare_InvokesCertbot(t *testing.T) {
 		t.Fatalf("EnableSSL() = %v", err)
 	}
 
+	installed := slices.ContainsFunc(rr.commands, func(c []string) bool {
+		return strings.Join(c, " ") == "apt-get install -y python3-certbot-dns-cloudflare"
+	})
+	if !installed {
+		t.Error("missing certbot DNS plugin should be installed")
+	}
+
 	cmd := findCertbotCmd(t, rr.commands)
 	all := strings.Join(cmd, " ")
 	if !strings.Contains(all, "--dns-cloudflare") {
@@ -357,5 +381,53 @@ func TestEnableSSL_RollsBackStateWhenForceSSLAdminFails(t *testing.T) {
 	}
 	if got.KeyPath != "" {
 		t.Errorf("KeyPath should be empty after rollback, got %q", got.KeyPath)
+	}
+}
+
+func TestEnableSSL_RunsWPAsSiteUser(t *testing.T) {
+	rr := &recordingRunner{}
+	m, dir := setupManagerWithRunner(t, rr)
+	seedSSLSite(t, m, dir)
+	if err := m.EnableSSL(context.Background(), sslTestSite, SSLOptions{Email: "a@b.c"}); err != nil {
+		t.Fatalf("EnableSSL() = %v", err)
+	}
+	assertNoRootWP(t, rr.commands, "site-user")
+}
+
+func TestEnableSSL_NonWP_SkipsWPCLI(t *testing.T) {
+	for _, typ := range []string{"html", "php"} {
+		t.Run(typ, func(t *testing.T) {
+			rr := &recordingRunner{}
+			m, _ := setupManagerWithRunner(t, rr)
+			if err := m.store.Add(state.Site{Name: "plain.test", Type: typ, PHPVersion: "83", Preset: "standard"}); err != nil {
+				t.Fatalf("store.Add: %v", err)
+			}
+			if err := m.EnableSSL(context.Background(), "plain.test", SSLOptions{Email: "a@b.c"}); err != nil {
+				t.Fatalf("EnableSSL() = %v", err)
+			}
+			if s, _ := m.store.Find("plain.test"); !s.SSLEnabled {
+				t.Error("SSLEnabled should be true")
+			}
+			for _, cmd := range rr.commands {
+				if isWPCmd(cmd) {
+					t.Errorf("unexpected wp-cli call: %v", cmd)
+				}
+			}
+		})
+	}
+}
+
+func TestEnableSSL_WPWithoutUser_FailsBeforeCertbot(t *testing.T) {
+	rr := &recordingRunner{}
+	m, _ := setupManagerWithRunner(t, rr)
+	if err := m.store.Add(state.Site{Name: "old.test", Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+		t.Fatalf("store.Add: %v", err)
+	}
+	err := m.EnableSSL(context.Background(), "old.test", SSLOptions{Email: "a@b.c"})
+	if err == nil || !strings.Contains(err.Error(), "--isolate") {
+		t.Fatalf("EnableSSL() = %v, want --isolate hint", err)
+	}
+	if len(rr.commands) != 0 {
+		t.Errorf("nothing should run, got %v", rr.commands)
 	}
 }

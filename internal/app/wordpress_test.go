@@ -2,13 +2,16 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/aprakasa/gow/internal/site"
 	"github.com/aprakasa/gow/internal/stack"
 )
 
@@ -48,13 +51,8 @@ func (r *installRunner) Output(_ context.Context, name string, args ...string) (
 	// installWordPress verifies the admin user via:
 	//   wp user get <user> --field=user_login
 	// Return the requested username so the verify check passes.
-	if isWPUserGet(name, args) {
-		for _, a := range args {
-			if a == "user" || a == "get" || strings.HasPrefix(a, "--") || strings.HasPrefix(a, "/") || a == "wp" {
-				continue
-			}
-			return a + "\n", nil
-		}
+	if wp := wpArgs(name, args); len(wp) >= 3 && wp[0] == "user" && wp[1] == "get" {
+		return wp[2] + "\n", nil
 	}
 	return "", nil
 }
@@ -70,18 +68,24 @@ func (r *installRunner) Stream(_ context.Context, stdin io.Reader, _, _ io.Write
 
 var _ stack.Runner = (*installRunner)(nil)
 
-func isWPConfigCreate(name string, args []string) bool {
-	if name != stack.WPCLIBinPath && name != "wp" {
-		return false
+// wpArgs returns the wp-cli arguments of a command, without the leading
+// --path, or nil when the command does not invoke wp-cli.
+func wpArgs(name string, args []string) []string {
+	full := append([]string{name}, args...)
+	i := slices.Index(full, stack.WPCLIBinPath)
+	if i < 0 {
+		return nil
 	}
-	return len(args) >= 2 && args[0] == "config" && args[1] == "create"
+	rest := full[i+1:]
+	if len(rest) > 0 && strings.HasPrefix(rest[0], "--path=") {
+		rest = rest[1:]
+	}
+	return rest
 }
 
-func isWPUserGet(name string, args []string) bool {
-	if name != stack.WPCLIBinPath && name != "wp" {
-		return false
-	}
-	return len(args) >= 2 && args[0] == "user" && args[1] == "get"
+func isWPConfigCreate(name string, args []string) bool {
+	wp := wpArgs(name, args)
+	return len(wp) >= 2 && wp[0] == "config" && wp[1] == "create"
 }
 
 var dbPassRE = regexp.MustCompile(`define\(\s*'DB_PASSWORD'\s*,\s*'([^']+)'\s*\)`)
@@ -150,5 +154,58 @@ func TestInstallWordPress_DBPasswordNeverInArgv(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("DB password not found in any Stream stdin; expected CREATE USER ... IDENTIFIED BY '<pass>' delivered via stdin")
+	}
+}
+
+// The admin password must reach wp-cli on stdin, and every wp-cli call must run
+// as the site user.
+func TestInstallWordPress_AdminPasswordOnStdinAsSiteUser(t *testing.T) {
+	for _, multisite := range []string{"", "subdomain"} {
+		t.Run("multisite="+multisite, func(t *testing.T) {
+			dir := redirectCronDir(t)
+			webRoot := filepath.Join(dir, "www")
+			r := &installRunner{docRoot: filepath.Join(webRoot, "my-shop.example", "htdocs")}
+			var out strings.Builder
+			if err := installWordPress(&out, context.Background(), r, "my-shop.example", webRoot, "lscache", multisite); err != nil {
+				t.Fatalf("installWordPress() = %v", err)
+			}
+			m := regexp.MustCompile(`Password: (\S+)`).FindStringSubmatch(out.String())
+			if m == nil {
+				t.Fatalf("no password in output:\n%s", out.String())
+			}
+			if !slices.Contains(r.stdins, m[1]+"\n") {
+				t.Error("admin password was not delivered on stdin")
+			}
+			user := site.UserName("my-shop.example")
+			for _, cmd := range r.commands {
+				all := strings.Join(cmd, " ")
+				if strings.Contains(all, m[1]) {
+					t.Errorf("admin password leaked in argv: %v", cmd)
+				}
+				if slices.Contains(cmd, stack.WPCLIBinPath) &&
+					(!strings.Contains(all, "runuser -u "+user+" -- ") || strings.Contains(all, "--allow-root")) {
+					t.Errorf("wp-cli should run as %s: %s", user, all)
+				}
+			}
+		})
+	}
+}
+
+type failingStreamRunner struct{ installRunner }
+
+func (failingStreamRunner) Stream(_ context.Context, stdin io.Reader, stdout, _ io.Writer, _ string, _ ...string) error {
+	pass, _ := io.ReadAll(stdin) //nolint:errcheck // test mock
+	quoted := strings.ReplaceAll(strings.TrimSpace(string(pass)), "'", `'\''`)
+	_, _ = io.WriteString(stdout, "wp core install --admin_password='"+quoted+"'\nError: boom")
+	return errors.New("exit 1")
+}
+
+func TestInstallWithPassword_RedactsPasswordInError(t *testing.T) {
+	err := installWithPassword(context.Background(), &failingStreamRunner{}, "site-a", "/var/www/a", "s3c'ret", []string{"core", "install"})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err = %v, want wp-cli output", err)
+	}
+	if strings.Contains(err.Error(), "s3c") {
+		t.Errorf("password leaked in error: %v", err)
 	}
 }

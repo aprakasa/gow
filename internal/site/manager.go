@@ -5,6 +5,8 @@ package site
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,10 +145,9 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	return m.ols.GracefulReload(ctx)
 }
 
-// computeAllocations returns a name→Allocation map for PHP-enabled sites.
-// HTML sites are absent from the map; callers get the zero Allocation, which
-// the template handles correctly (no PHP fields emitted).
-func (m *Manager) computeAllocations(sites []state.Site) (map[string]allocator.Allocation, error) {
+// AllocatorInputs converts sites to allocator requests. HTML sites run no PHP
+// and are left out.
+func AllocatorInputs(sites []state.Site) []allocator.SiteInput {
 	inputs := make([]allocator.SiteInput, 0, len(sites))
 	for _, s := range sites {
 		if siteType(s) == "html" {
@@ -159,6 +160,14 @@ func (m *Manager) computeAllocations(sites []state.Site) (map[string]allocator.A
 		}
 		inputs = append(inputs, in)
 	}
+	return inputs
+}
+
+// computeAllocations returns a name→Allocation map for PHP-enabled sites.
+// HTML sites are absent from the map; callers get the zero Allocation, which
+// the template handles correctly (no PHP fields emitted).
+func (m *Manager) computeAllocations(sites []state.Site) (map[string]allocator.Allocation, error) {
+	inputs := AllocatorInputs(sites)
 	out := map[string]allocator.Allocation{}
 	if len(inputs) == 0 {
 		return out, nil
@@ -314,8 +323,19 @@ func siteType(s state.Site) string {
 // UserName returns the system user name for a site domain.
 // Dots are replaced with hyphens so the name works with chown's user:group
 // syntax (chown treats '.' as a user/group separator).
+//
+// Domains that contain a hyphen ("a-b.com" would otherwise share a user with
+// "a.b.com") or exceed the 32-character limit of useradd get a hash suffix.
+// Existing sites keep the name recorded in their state entry.
 func UserName(domain string) string {
-	return "site-" + strings.ReplaceAll(domain, ".", "-")
+	const maxLen = 32
+	name := "site-" + strings.ReplaceAll(domain, ".", "-")
+	if len(name) <= maxLen && !strings.Contains(domain, "-") {
+		return name
+	}
+	sum := sha256.Sum256([]byte(domain))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	return name[:min(len(name), maxLen-len(suffix))] + suffix
 }
 
 // needsIsolation returns true for site types that run PHP and need a
@@ -406,6 +426,11 @@ func (m *Manager) SetLogrotateConfPath(path string) {
 // mode for sites that have no PHP version (e.g. HTML sites).
 func (m *Manager) SetDefaultPHP(ver string) {
 	m.defaultPHP = ver
+}
+
+// runWP runs a non-interactive WP-CLI command as the site's system user.
+func (m *Manager) runWP(ctx context.Context, s state.Site, args ...string) error {
+	return stack.RunWP(ctx, m.runner, s.UnixUser, filepath.Join(m.webRoot, s.Name), args...)
 }
 
 // userExists checks whether a system user exists by running `id <name>`.

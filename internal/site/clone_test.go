@@ -88,6 +88,9 @@ func TestClone_Success(t *testing.T) {
 		t.Errorf("CacheMode = %q, want lscache", s.CacheMode)
 	}
 
+	assertNoRootWP(t, rr.commands, "site-dst-test")
+	assertChownBeforeWP(t, rr.commands)
+
 	// Verify command sequence.
 	var sawDump, sawCreateDB, sawImportDB, sawSearchReplace, sawConfigSet bool
 	for _, cmd := range rr.commands {
@@ -124,6 +127,23 @@ func TestClone_Success(t *testing.T) {
 	}
 	if !sawConfigSet {
 		t.Error("expected wp config set DB_NAME")
+	}
+}
+
+// assertChownBeforeWP checks files are handed to the site user before wp-cli,
+// which runs as that user, needs to read and write them.
+func assertChownBeforeWP(t *testing.T, cmds [][]string) {
+	t.Helper()
+	copied, owned := false, false
+	for _, cmd := range cmds {
+		switch {
+		case cmd[0] == "cp":
+			copied, owned = true, false
+		case cmd[0] == "chown" && copied:
+			owned = true
+		case isWPCmd(cmd) && !owned:
+			t.Errorf("wp-cli ran before chown: %v", cmd)
+		}
 	}
 }
 

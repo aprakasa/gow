@@ -77,9 +77,24 @@ func (m *Manager) Backup(ctx context.Context, name string) (string, error) {
 	if err := os.MkdirAll(BackupDir, 0o700); err != nil { //nolint:gosec // backup dir holds DB dumps
 		return "", fmt.Errorf("site: backup %s: mkdir %s: %w", name, BackupDir, err)
 	}
+	// MkdirAll leaves an existing directory's mode alone, and older installers
+	// created this one world-readable.
+	if err := os.Chmod(BackupDir, 0o700); err != nil { //nolint:gosec // directory needs the execute bit
+		return "", fmt.Errorf("site: backup %s: chmod %s: %w", name, BackupDir, err)
+	}
 	ts := time.Now().UTC().Format("20060102-150405")
 	archivePath := filepath.Join(BackupDir, name+"-"+ts+".tar.gz")
+	// Create the archive up front so tar writes into a private file instead of
+	// one with umask-derived permissions.
+	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // path built from validated site name
+	if err != nil {
+		return "", fmt.Errorf("site: backup %s: create archive: %w", name, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("site: backup %s: create archive: %w", name, err)
+	}
 	if err := m.runner.Run(ctx, "tar", "czf", archivePath, "-C", tmp, "."); err != nil {
+		_ = os.Remove(archivePath) // don't leave a truncated archive for prune to count
 		return "", fmt.Errorf("site: backup %s: tar: %w", name, err)
 	}
 

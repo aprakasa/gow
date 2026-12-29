@@ -35,7 +35,7 @@ func (m *Manager) Update(ctx context.Context, name, phpVersion, preset string, c
 			s.Preset = preset
 			s.CustomPreset = custom
 		}
-		if isolate {
+		if isolate && s.UnixUser == "" {
 			s.UnixUser = UserName(name)
 		}
 	}); err != nil {

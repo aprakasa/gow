@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/aprakasa/gow/internal/dbsql"
 	"github.com/aprakasa/gow/internal/site"
 	"github.com/aprakasa/gow/internal/stack"
+	"github.com/aprakasa/gow/internal/state"
 )
 
 var wpConfigPasswordRE = regexp.MustCompile(`(?m)^\s*define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"][^'"]*['"]\s*\)\s*;`)
@@ -31,27 +33,78 @@ func writeWPConfigPasswordDirect(docRoot, pass string) error {
 // cronDir is the system cron drop-in directory. Overridden in tests.
 var cronDir = "/etc/cron.d"
 
-// writeCronFile creates /etc/cron.d/gow-<domain> with a WP cron event runner.
-func writeCronFile(domain, docRoot string) error {
-	path := filepath.Join(cronDir, "gow-"+domain)
+// cronFilePath returns the per-site cron drop-in path. Debian's cron silently
+// ignores /etc/cron.d entries whose name contains a dot, so dots become
+// underscores. Underscores are not valid in domains, which keeps names unique.
+func cronFilePath(domain string) string {
+	return filepath.Join(cronDir, "gow-"+strings.ReplaceAll(domain, ".", "_"))
+}
+
+// legacyCronFilePath returns the path used by older releases. Those entries
+// ran WP-CLI as root and, because of the dots, were never picked up by cron.
+func legacyCronFilePath(domain string) string {
+	return filepath.Join(cronDir, "gow-"+domain)
+}
+
+// writeCronFile installs a WP cron event runner for the site and removes any
+// legacy entry. The job runs as unixUser, never root: WP-CLI executes the
+// site's own PHP, so running it as root would let a compromised site take over
+// the server.
+//
+// HOME points at the site root because site users have no home directory; it is
+// owned by the site user and sits outside the served htdocs.
+func writeCronFile(domain, webRoot, unixUser string) error {
+	if unixUser == "" || unixUser == "root" {
+		return fmt.Errorf("write cron %s: site has no dedicated system user", domain)
+	}
+	siteRoot := filepath.Join(webRoot, domain)
 	content := fmt.Sprintf(
-		"*/5 * * * * root cd %s && %s cron event run --due-now --allow-root >/dev/null 2>&1\n",
-		docRoot, stack.WPCLIBinPath,
+		"HOME=%s\n*/5 * * * * %s cd %s && %s cron event run --due-now >/dev/null 2>&1\n",
+		siteRoot, unixUser, filepath.Join(siteRoot, "htdocs"), stack.WPCLIBinPath,
 	)
 	if err := os.MkdirAll(cronDir, 0o755); err != nil { //nolint:gosec // cron.d must be world-readable
 		return fmt.Errorf("create %s: %w", cronDir, err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil { //nolint:gosec // cron entry, not secret
+	if err := os.WriteFile(cronFilePath(domain), []byte(content), 0o644); err != nil { //nolint:gosec // cron entry, not secret
 		return fmt.Errorf("write cron %s: %w", domain, err)
+	}
+	return removeIfExists(legacyCronFilePath(domain))
+}
+
+// removeCronFile removes the per-site cron entry, including the legacy one.
+// Tolerates already-gone files.
+func removeCronFile(domain string) error {
+	return errors.Join(
+		removeIfExists(cronFilePath(domain)),
+		removeIfExists(legacyCronFilePath(domain)),
+	)
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove cron: %w", err)
 	}
 	return nil
 }
 
-// removeCronFile removes the per-site cron entry. Tolerates already-gone files.
-func removeCronFile(domain string) error {
-	path := filepath.Join(cronDir, "gow-"+domain)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove cron %s: %w", domain, err)
+// migrateCronFiles replaces legacy root cron entries with per-user ones. Sites
+// without a dedicated user are skipped with a warning, since there is no
+// unprivileged account to run their cron as.
+func migrateCronFiles(w io.Writer, sites []state.Site, webRoot string) error {
+	for _, s := range sites {
+		if _, err := os.Stat(legacyCronFilePath(s.Name)); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("stat cron %s: %w", s.Name, err)
+		}
+		if s.UnixUser == "" {
+			fmt.Fprintf(w, "  warning: WP cron for %s is inactive; run: gow site update %s --isolate\n", s.Name, s.Name)
+			continue
+		}
+		if err := writeCronFile(s.Name, webRoot, s.UnixUser); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -91,7 +144,12 @@ func promptDefault(w io.Writer, label, def string) string {
 }
 
 func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, webRoot, cacheMode, multisite string) error {
-	docRoot := filepath.Join(webRoot, domain, "htdocs")
+	siteRoot := filepath.Join(webRoot, domain)
+	docRoot := filepath.Join(siteRoot, "htdocs")
+	unixUser := site.UserName(domain)
+	wp := func(args ...string) error {
+		return stack.RunWP(ctx, r, unixUser, siteRoot, args...)
+	}
 
 	// Prompt for WP admin credentials.
 	fmt.Fprintln(w, "\n  WordPress setup:")
@@ -107,44 +165,28 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 
 	// Download WordPress.
 	fmt.Fprint(w, "  Downloading WordPress...")
-	if err := r.Run(ctx, stack.WPCLIBinPath, "core", "download", "--path="+docRoot, "--allow-root"); err != nil {
+	if err := wp("core", "download"); err != nil {
 		return fmt.Errorf("wp core download: %w", err)
 	}
 	fmt.Fprintln(w, " OK")
 
-	// wp core download runs as root, so extracted files are owned by root.
-	// Fix ownership so PHP (running as the site's isolated user) can write.
-	unixUser := site.UserName(domain)
-	if err := r.Run(ctx, "chown", "-R", unixUser+":"+unixUser, docRoot); err != nil {
-		return fmt.Errorf("chown docroot: %w", err)
-	}
 	dbName := dbsql.DBName(domain)
 	dbUser := dbName
 	dbPass := dbsql.Password(20)
-	qDB, err := dbsql.QuoteIdent(dbName)
+	sql, err := dbsql.ProvisionSQL(domain, dbPass)
 	if err != nil {
 		return err
 	}
-	qUser, err := dbsql.QuoteIdent(dbUser)
-	if err != nil {
-		return err
-	}
-	qPass := dbsql.Escape(dbPass)
 
 	fmt.Fprint(w, "  Creating database...")
-	sql := fmt.Sprintf(
-		"CREATE DATABASE IF NOT EXISTS %s; CREATE USER IF NOT EXISTS %s@'localhost' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost'; FLUSH PRIVILEGES;",
-		qDB, qUser, qPass, qDB, qUser,
-	)
 	if err := r.Stream(ctx, strings.NewReader(sql), io.Discard, io.Discard, "mariadb"); err != nil {
 		return fmt.Errorf("create database: %w", err)
 	}
 	fmt.Fprintln(w, " OK")
 	dbPrefix := "wp_" + strings.ToLower(dbsql.Password(6)) + "_"
-	if err := r.Run(ctx, stack.WPCLIBinPath, "config", "create",
+	if err := wp("config", "create",
 		"--dbname="+dbName, "--dbuser="+dbUser, "--dbpass=placeholder",
 		"--dbprefix="+dbPrefix,
-		"--allow-root", "--path="+docRoot,
 	); err != nil {
 		return fmt.Errorf("wp config create: %w", err)
 	}
@@ -153,29 +195,29 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 	}
 
 	// Use direct filesystem access — no FTP prompt for plugin/theme installs.
-	if err := r.Run(ctx, stack.WPCLIBinPath, "config", "set", "FS_METHOD", "direct",
-		"--type=constant", "--allow-root", "--path="+docRoot,
+	if err := wp("config", "set", "FS_METHOD", "direct",
+		"--type=constant",
 	); err != nil {
 		return fmt.Errorf("wp config set FS_METHOD: %w", err)
 	}
 
 	// Disable WP-Cron — replaced by system crontab.
-	if err := r.Run(ctx, stack.WPCLIBinPath, "config", "set", "DISABLE_WP_CRON", "true",
-		"--type=constant", "--allow-root", "--path="+docRoot,
+	if err := wp("config", "set", "DISABLE_WP_CRON", "true",
+		"--type=constant",
 	); err != nil {
 		return fmt.Errorf("wp config set DISABLE_WP_CRON: %w", err)
 	}
 
 	// Prevent theme/plugin file editing in the admin dashboard.
-	if err := r.Run(ctx, stack.WPCLIBinPath, "config", "set", "DISALLOW_FILE_EDIT", "true",
-		"--type=constant", "--allow-root", "--path="+docRoot,
+	if err := wp("config", "set", "DISALLOW_FILE_EDIT", "true",
+		"--type=constant",
 	); err != nil {
 		return fmt.Errorf("wp config set DISALLOW_FILE_EDIT: %w", err)
 	}
 
 	// Enable automatic core updates (minor + major).
-	if err := r.Run(ctx, stack.WPCLIBinPath, "config", "set", "WP_AUTO_UPDATE_CORE", "true",
-		"--type=constant", "--allow-root", "--path="+docRoot,
+	if err := wp("config", "set", "WP_AUTO_UPDATE_CORE", "true",
+		"--type=constant",
 	); err != nil {
 		return fmt.Errorf("wp config set WP_AUTO_UPDATE_CORE: %w", err)
 	}
@@ -199,11 +241,11 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 		}
 		for _, c := range consts {
 			args := []string{"config", "set", c.name, c.val,
-				"--type=constant", "--allow-root", "--path=" + docRoot}
+				"--type=constant"}
 			if c.raw {
 				args = append(args, "--raw")
 			}
-			if err := r.Run(ctx, stack.WPCLIBinPath, args...); err != nil {
+			if err := wp(args...); err != nil {
 				return fmt.Errorf("wp config set %s: %w", c.name, err)
 			}
 		}
@@ -211,35 +253,29 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 
 	// Install WordPress (single or multisite).
 	fmt.Fprint(w, "  Installing WordPress...")
+	installArgs := []string{"core", "install"}
 	if multisite != "" {
-		msArgs := []string{"core", "multisite-install",
-			"--url=" + domain, "--title=" + domain,
-			"--admin_user=" + adminUser, "--admin_password=" + adminPass,
-			"--admin_email=" + adminEmail,
-			"--allow-root", "--path=" + docRoot,
-		}
+		installArgs = []string{"core", "multisite-install"}
 		if multisite == "subdomain" {
-			msArgs = append(msArgs, "--subdomains")
+			installArgs = append(installArgs, "--subdomains")
 		}
-		if err := r.Run(ctx, stack.WPCLIBinPath, msArgs...); err != nil {
-			return fmt.Errorf("wp core multisite-install: %w", err)
-		}
-	} else {
-		if err := r.Run(ctx, stack.WPCLIBinPath, "core", "install",
-			"--url="+domain, "--title="+domain,
-			"--admin_user="+adminUser, "--admin_password="+adminPass,
-			"--admin_email="+adminEmail,
-			"--allow-root", "--path="+docRoot,
-		); err != nil {
-			return fmt.Errorf("wp core install: %w", err)
-		}
+	}
+	installArgs = append(installArgs,
+		"--url="+domain, "--title="+domain,
+		"--admin_user="+adminUser, "--admin_email="+adminEmail,
+	)
+	if err := installWithPassword(ctx, r, unixUser, siteRoot, adminPass, installArgs); err != nil {
+		return fmt.Errorf("wp %s %s: %w", installArgs[0], installArgs[1], err)
 	}
 	fmt.Fprintln(w, " OK")
 
 	// Verify the admin user was actually created.
 	fmt.Fprint(w, "  Verifying admin user...")
-	out, err := r.Output(ctx, stack.WPCLIBinPath, "user", "get", adminUser,
-		"--field=user_login", "--allow-root", "--path="+docRoot)
+	bin, getArgs, err := stack.WPCommand(unixUser, siteRoot, false, "user", "get", adminUser, "--field=user_login")
+	if err != nil {
+		return err
+	}
+	out, err := r.Output(ctx, bin, getArgs...)
 	if err != nil {
 		return fmt.Errorf("admin user %q not found after install: %w", adminUser, err)
 	}
@@ -257,7 +293,6 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 	if err := r.Run(ctx, "touch", htaccess); err != nil {
 		return fmt.Errorf("create .htaccess: %w", err)
 	}
-	unixUser = site.UserName(domain)
 	if err := r.Run(ctx, "chown", unixUser+":"+unixUser, htaccess); err != nil {
 		return fmt.Errorf("chown .htaccess: %w", err)
 	}
@@ -275,29 +310,27 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 
 	if cacheMode == "lscache" {
 		fmt.Fprint(w, "  Installing LiteSpeed Cache...")
-		wpPluginArgs := []string{"plugin", "install", "litespeed-cache",
-			"--activate", "--allow-root", "--path=" + docRoot}
+		wpPluginArgs := []string{"plugin", "install", "litespeed-cache", "--activate"}
 		if multisite != "" {
 			wpPluginArgs = append(wpPluginArgs, "--url="+domain)
 		}
-		if err := r.Run(ctx, stack.WPCLIBinPath, wpPluginArgs...); err != nil {
+		if err := wp(wpPluginArgs...); err != nil {
 			return fmt.Errorf("install lscache: %w", err)
 		}
 		fmt.Fprintln(w, " OK")
 		fmt.Fprint(w, "  Configuring object cache...")
-		if err := configureObjectCache(ctx, r, docRoot, domain, multisite); err != nil {
+		if err := configureObjectCache(ctx, r, unixUser, siteRoot, domain, multisite); err != nil {
 			return err
 		}
 		fmt.Fprintln(w, " OK")
 	}
 
-	if err := writeCronFile(domain, docRoot); err != nil {
+	if err := writeCronFile(domain, webRoot, unixUser); err != nil {
 		return err
 	}
 
-	// Final ownership fix: WP-CLI runs as root, so any files it created
-	// during install (upgrade dir, uploads, object-cache.php, etc.) are
-	// root-owned. Re-chown the entire document root one last time.
+	// Final ownership fix for files created outside WP-CLI (.user.ini, the
+	// object-cache.php drop-in), which are root-owned.
 	if err := r.Run(ctx, "chown", "-R", unixUser+":"+unixUser, docRoot); err != nil {
 		return fmt.Errorf("final chown docroot: %w", err)
 	}
@@ -309,9 +342,33 @@ func installWordPress(w io.Writer, ctx context.Context, r stack.Runner, domain, 
 	return nil
 }
 
+// installWithPassword runs a `wp core` install subcommand, passing the admin
+// password on stdin via --prompt so it never shows up in a process listing.
+// WP-CLI echoes prompted values, so its output is redacted before being
+// attached to an error.
+func installWithPassword(ctx context.Context, r stack.Runner, unixUser, siteRoot, pass string, args []string) error {
+	name, full, err := stack.WPCommand(unixUser, siteRoot, false, append(args, "--prompt=admin_password")...)
+	if err != nil {
+		return err
+	}
+	var out bytes.Buffer
+	if err := r.Stream(ctx, strings.NewReader(pass+"\n"), &out, &out, name, full...); err != nil {
+		redact := strings.NewReplacer(
+			strings.ReplaceAll(pass, "'", `'\''`), "[redacted]", // as shell-quoted by WP-CLI
+			pass, "[redacted]",
+		)
+		return fmt.Errorf("%w: %s", err, redact.Replace(out.String()))
+	}
+	return nil
+}
+
 // configureObjectCache sets up LSCache to use Redis via Unix socket as object
 // cache and copies the object-cache.php drop-in.
-func configureObjectCache(ctx context.Context, r stack.Runner, docRoot, domain, multisite string) error {
+func configureObjectCache(ctx context.Context, r stack.Runner, unixUser, siteRoot, domain, multisite string) error {
+	docRoot := filepath.Join(siteRoot, "htdocs")
+	wp := func(args ...string) error {
+		return stack.RunWP(ctx, r, unixUser, siteRoot, args...)
+	}
 	// Set individual litespeed.conf.* options (LSCache v5+ format).
 	opts := []struct{ key, val string }{
 		{"object", "1"},
@@ -324,12 +381,11 @@ func configureObjectCache(ctx context.Context, r stack.Runner, docRoot, domain, 
 		{"object-db_id", "0"},
 	}
 	for _, o := range opts {
-		args := []string{"option", "update", "litespeed.conf." + o.key, o.val,
-			"--allow-root", "--path=" + docRoot}
+		args := []string{"option", "update", "litespeed.conf." + o.key, o.val}
 		if multisite != "" {
 			args = append(args, "--url="+domain)
 		}
-		if err := r.Run(ctx, stack.WPCLIBinPath, args...); err != nil {
+		if err := wp(args...); err != nil {
 			return fmt.Errorf("set litespeed.conf.%s: %w", o.key, err)
 		}
 	}
@@ -348,12 +404,11 @@ func configureObjectCache(ctx context.Context, r stack.Runner, docRoot, domain, 
 );
 file_put_contents(WP_CONTENT_DIR . '/.litespeed_conf.dat', wp_json_encode($dat));
 `
-	evalArgs := []string{"eval", phpEval,
-		"--allow-root", "--path=" + docRoot}
+	evalArgs := []string{"eval", phpEval}
 	if multisite != "" {
 		evalArgs = append(evalArgs, "--url="+domain)
 	}
-	if err := r.Run(ctx, stack.WPCLIBinPath, evalArgs...); err != nil {
+	if err := wp(evalArgs...); err != nil {
 		return fmt.Errorf("write litespeed_conf.dat: %w", err)
 	}
 	// Copy object-cache.php drop-in (LSCache may not auto-create via CLI).
