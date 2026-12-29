@@ -12,7 +12,7 @@ import (
 func TestFlush_WP_NoCache_RunsOnlyCacheFlush(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -41,7 +41,7 @@ func TestFlush_WP_NoCache_RunsOnlyCacheFlush(t *testing.T) {
 func TestFlush_WP_LSCache_RunsBoth(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", PHPVersion: "83", Preset: "standard", CacheMode: "lscache"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard", CacheMode: "lscache"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -70,7 +70,7 @@ func TestFlush_WP_LSCache_RunsBoth(t *testing.T) {
 func TestFlush_Multisite_AddsURL(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "net.test", Type: "wp", PHPVersion: "83", Preset: "standard", Multisite: "subdirectory"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "net.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard", Multisite: "subdirectory"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -143,7 +143,7 @@ func TestFlush_LSCachePurgeFailure_IsWarning(t *testing.T) {
 		failed: context.DeadlineExceeded, // any error
 	}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", PHPVersion: "83", Preset: "standard", CacheMode: "lscache"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard", CacheMode: "lscache"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 

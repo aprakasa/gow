@@ -74,13 +74,11 @@ func RunCreate(cfg CLIConfig, sf SiteFlags, domain string, d Deps) error {
 		}
 		defer m.Close() //nolint:errcheck // lock release; Close always returns nil
 
-		if _, exists := m.Store().Find(domain); exists {
-			if !sf.Force {
-				return fmt.Errorf("site %q already exists (use --force to replace)", domain)
-			}
-			if err := m.Delete(d.Ctx, domain); err != nil {
-				return fmt.Errorf("--force: delete existing: %w", err)
-			}
+		if err := site.ValidateCreate(domain, sf.SiteType, "standard", "", "", nil); err != nil {
+			return err
+		}
+		if err := replaceExisting(m, sf.Force, domain, d); err != nil {
+			return err
 		}
 
 		if err := m.Create(d.Ctx, domain, sf.SiteType, "", "standard", "", "", nil); err != nil {
@@ -119,13 +117,11 @@ func RunCreate(cfg CLIConfig, sf SiteFlags, domain string, d Deps) error {
 	}
 	defer m.Close() //nolint:errcheck // lock release; Close always returns nil
 
-	if _, exists := m.Store().Find(domain); exists {
-		if !sf.Force {
-			return fmt.Errorf("site %q already exists (use --force to replace)", domain)
-		}
-		if err := m.Delete(d.Ctx, domain); err != nil {
-			return fmt.Errorf("--force: delete existing: %w", err)
-		}
+	if err := site.ValidateCreate(domain, sf.SiteType, preset, cacheMode, sf.Multisite, custom); err != nil {
+		return err
+	}
+	if err := replaceExisting(m, sf.Force, domain, d); err != nil {
+		return err
 	}
 
 	if err := m.Create(d.Ctx, domain, sf.SiteType, phpVer, preset, cacheMode, sf.Multisite, custom); err != nil {
@@ -150,6 +146,28 @@ func RunCreate(cfg CLIConfig, sf SiteFlags, domain string, d Deps) error {
 		}
 	} else {
 		fmt.Fprintf(d.Stdout, "Site %s created.\n", domain)
+	}
+	return nil
+}
+
+// replaceExisting clears the way for creating domain. An existing site is an
+// error unless force is set, in which case the site and its database and cron
+// entry are deleted.
+func replaceExisting(m *site.Manager, force bool, domain string, d Deps) error {
+	existing, ok := m.Store().Find(domain)
+	if !ok {
+		return nil
+	}
+	if !force {
+		return fmt.Errorf("site %q already exists (use --force to replace)", domain)
+	}
+	if err := m.Delete(d.Ctx, domain); err != nil {
+		return fmt.Errorf("--force: delete existing: %w", err)
+	}
+	if existing.Type != "html" {
+		if err := d.DBCleanup(domain); err != nil {
+			return fmt.Errorf("--force: delete existing database: %w", err)
+		}
 	}
 	return nil
 }
@@ -254,19 +272,7 @@ func RunInfo(cfg CLIConfig, sf SiteFlags, domain string, w io.Writer, d Deps) er
 	}
 
 	sites := store.Sites()
-	inputs := make([]allocator.SiteInput, 0, len(sites))
-	for _, s := range sites {
-		if s.Type == "html" {
-			continue
-		}
-		in := allocator.SiteInput{Name: s.Name, Preset: s.Preset}
-		if s.CustomPreset != nil {
-			in.CustomPHPMemoryMB = s.CustomPreset.PHPMemoryMB
-			in.CustomWorkerBudgetMB = s.CustomPreset.WorkerBudgetMB
-		}
-		inputs = append(inputs, in)
-	}
-	allocs, err := allocator.Compute(specs.TotalRAMMB, specs.CPUCores, inputs, policy)
+	allocs, err := allocator.Compute(specs.TotalRAMMB, specs.CPUCores, site.AllocatorInputs(sites), policy)
 	if err != nil {
 		return fmt.Errorf("compute allocations: %w", err)
 	}
@@ -467,9 +473,11 @@ func RunStatus(cfg CLIConfig, w io.Writer, d Deps) error {
 		return formatStatus(w, specs.TotalRAMMB, nil, policy)
 	}
 
-	inputs := make([]allocator.SiteInput, len(sites))
-	for i, s := range sites {
-		inputs[i] = allocator.SiteInput{Name: s.Name, Preset: s.Preset}
+	inputs := site.AllocatorInputs(sites)
+	if len(inputs) == 0 {
+		fmt.Fprintln(w, "No PHP sites to allocate resources for.")
+		appendLiveStatus(w, cfg, d)
+		return nil
 	}
 
 	allocs, err := allocator.Compute(specs.TotalRAMMB, specs.CPUCores, inputs, policy)

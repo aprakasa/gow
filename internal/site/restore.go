@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/aprakasa/gow/internal/dbsql"
-	"github.com/aprakasa/gow/internal/stack"
 	"github.com/aprakasa/gow/internal/state"
 )
 
@@ -77,6 +76,16 @@ func (m *Manager) Restore(ctx context.Context, name, archivePath string) error {
 		}
 	}
 
+	// Extracted files belong to root. Hand them over before WP-CLI runs as the
+	// site's user.
+	siteEntry, _ := m.store.Find(name)
+	if siteEntry.UnixUser != "" {
+		siteRoot := filepath.Join(m.webRoot, name)
+		if err := m.runner.Run(ctx, "chown", "-R", siteEntry.UnixUser+":"+siteEntry.UnixUser, siteRoot); err != nil {
+			return fmt.Errorf("site: restore %s: chown: %w", name, err)
+		}
+	}
+
 	// Restore database for WP sites.
 	if st == "wp" {
 		dbDump := filepath.Join(tmp, "db.sql")
@@ -86,20 +95,10 @@ func (m *Manager) Restore(ctx context.Context, name, archivePath string) error {
 
 		dbName := dbsql.DBName(name)
 		dbPass := dbsql.Password(20)
-		qDB, err := dbsql.QuoteIdent(dbName)
+		sql, err := dbsql.ProvisionSQL(name, dbPass)
 		if err != nil {
 			return fmt.Errorf("site: restore %s: %w", name, err)
 		}
-		qUser, err := dbsql.QuoteIdent(dbName)
-		if err != nil {
-			return fmt.Errorf("site: restore %s: %w", name, err)
-		}
-		qPass := dbsql.Escape(dbPass)
-
-		sql := fmt.Sprintf(
-			"CREATE DATABASE IF NOT EXISTS %s; CREATE USER IF NOT EXISTS %s@'localhost' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost'; FLUSH PRIVILEGES;",
-			qDB, qUser, qPass, qDB, qUser,
-		)
 		if err := m.runner.Stream(ctx, strings.NewReader(sql), io.Discard, io.Discard, "mariadb"); err != nil {
 			return fmt.Errorf("site: restore %s: create db: %w", name, err)
 		}
@@ -109,10 +108,10 @@ func (m *Manager) Restore(ctx context.Context, name, archivePath string) error {
 
 		// Rewrite wp-config.php DB credentials. DB_NAME/DB_USER go through
 		// wp-cli. DB_PASSWORD is written in-process to avoid argv exposure.
-		if err := m.runner.Run(ctx, stack.WPCLIBinPath, "config", "set", "DB_NAME", dbName, "--path="+docRoot, "--allow-root"); err != nil {
+		if err := m.runWP(ctx, siteEntry, "config", "set", "DB_NAME", dbName); err != nil {
 			return fmt.Errorf("site: restore %s: set DB_NAME: %w", name, err)
 		}
-		if err := m.runner.Run(ctx, stack.WPCLIBinPath, "config", "set", "DB_USER", dbName, "--path="+docRoot, "--allow-root"); err != nil {
+		if err := m.runWP(ctx, siteEntry, "config", "set", "DB_USER", dbName); err != nil {
 			return fmt.Errorf("site: restore %s: set DB_USER: %w", name, err)
 		}
 		if err := writeWPConfigPassword(docRoot, dbPass); err != nil {
@@ -122,17 +121,10 @@ func (m *Manager) Restore(ctx context.Context, name, archivePath string) error {
 		// Search-replace old domain if restoring to a different name.
 		origDomain := origSite.Name
 		if origDomain != "" && origDomain != name {
-			if err := m.runner.Run(ctx, stack.WPCLIBinPath, "search-replace", origDomain, name, "--all-tables", "--path="+docRoot, "--allow-root"); err != nil {
+			if err := m.runWP(ctx, siteEntry, "search-replace", origDomain, name, "--all-tables"); err != nil {
 				return fmt.Errorf("site: restore %s: search-replace: %w", name, err)
 			}
 		}
-	}
-
-	// Fix ownership.
-	siteEntry, _ := m.store.Find(name)
-	if siteEntry.UnixUser != "" {
-		siteRoot := filepath.Join(m.webRoot, name)
-		_ = m.runner.Run(ctx, "chown", "-R", siteEntry.UnixUser+":"+siteEntry.UnixUser, siteRoot)
 	}
 
 	committed = true

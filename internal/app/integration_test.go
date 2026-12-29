@@ -429,13 +429,13 @@ func TestConfigureObjectCache_CallsWPEvalAndCP(t *testing.T) {
 	r := &testmock.LoggingRunner{}
 	docRoot := "/var/www/example.com/htdocs"
 
-	if err := configureObjectCache(context.Background(), r, docRoot, "", ""); err != nil {
+	if err := configureObjectCache(context.Background(), r, "site-example-com", "/var/www/example.com", "", ""); err != nil {
 		t.Fatalf("configureObjectCache() = %v", err)
 	}
 
 	foundOptionUpdate, foundEval, foundCP := false, false, false
 	for _, c := range r.Calls {
-		if c.Name == stack.WPCLIBinPath {
+		if wpArgs(c.Name, c.Args) != nil {
 			hasPath := false
 			for _, a := range c.Args {
 				if strings.Contains(a, "--path="+docRoot) {
@@ -947,5 +947,106 @@ func TestRunCreate_ForceReplacesExistingSite(t *testing.T) {
 	}
 	if err := RunCreate(e.cfg, SiteFlags{SiteType: "html", Force: true}, "a.test", e.deps); err != nil {
 		t.Fatalf("--force create: %v", err)
+	}
+}
+
+func TestRunCreate_ForceDropsDatabase(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	var dropped []string
+	e.deps.DBCleanup = func(domain string) error {
+		dropped = append(dropped, domain)
+		return nil
+	}
+	sf := SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	sf.Force = true
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("--force create: %v", err)
+	}
+	if len(dropped) != 1 || dropped[0] != "a.test" {
+		t.Errorf("dropped = %v, want [a.test]", dropped)
+	}
+}
+
+// An invalid request must be rejected before --force deletes anything.
+func TestRunCreate_ForceKeepsSiteOnInvalidRequest(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	sf := SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	sf.Force = true
+	sf.Preset = "nonexistent"
+	if err := RunCreate(e.cfg, sf, "a.test", e.deps); err == nil {
+		t.Fatal("expected invalid preset to fail")
+	}
+	store, err := state.Open(e.cfg.StateFile)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close() //nolint:errcheck // test cleanup
+	if _, ok := store.Find("a.test"); !ok {
+		t.Error("existing site was deleted by an invalid --force request")
+	}
+}
+
+func TestRunStatus_CustomPresetAndHTML(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "html"}, "static.test", e.deps); err != nil {
+		t.Fatalf("create html: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := RunStatus(e.cfg, &buf, e.deps); err != nil {
+		t.Fatalf("RunStatus html only: %v", err)
+	}
+	if !strings.Contains(buf.String(), "No PHP sites") {
+		t.Errorf("html-only status = %q", buf.String())
+	}
+
+	sf := SiteFlags{SiteType: "wp", Preset: "custom", PHPMemory: 256, WorkerBudget: 128, PHP: "83"}
+	if err := RunCreate(e.cfg, sf, "custom.test", e.deps); err != nil {
+		t.Fatalf("create custom: %v", err)
+	}
+	buf.Reset()
+	if err := RunStatus(e.cfg, &buf, e.deps); err != nil {
+		t.Fatalf("RunStatus: %v", err)
+	}
+	if !strings.Contains(buf.String(), "custom.test") || strings.Contains(buf.String(), "static.test") {
+		t.Errorf("status should list only the PHP site, got:\n%s", buf.String())
+	}
+}
+
+// lockProbeRunner reports whether the state lock was free while streaming.
+type lockProbeRunner struct {
+	testmock.NoopRunner
+	stateFile string
+	err       error
+}
+
+func (r *lockProbeRunner) Stream(context.Context, io.Reader, io.Writer, io.Writer, string, ...string) error {
+	s, err := state.OpenWithTimeout(r.stateFile, 0)
+	if err == nil {
+		_ = s.Close()
+	}
+	r.err = err
+	return nil
+}
+
+func TestLongRunningCommands_ReleaseStateLock(t *testing.T) {
+	e := newTestEnvRealStore(t)
+	if err := RunCreate(e.cfg, SiteFlags{SiteType: "wp", Preset: "blog", PHP: "83"}, "a.test", e.deps); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	probe := &lockProbeRunner{stateFile: e.cfg.StateFile, err: errors.New("Stream not called")}
+	e.deps.NewRunner = func() stack.Runner { return probe }
+
+	if err := RunLog(e.cfg, LogFlags{Follow: true}, "a.test", e.deps); err != nil || probe.err != nil {
+		t.Errorf("RunLog: err=%v, lock: %v", err, probe.err)
+	}
+	probe.err = errors.New("Stream not called")
+	if err := RunWP(e.cfg, "a.test", []string{"shell"}, e.deps); err != nil || probe.err != nil {
+		t.Errorf("RunWP: err=%v, lock: %v", err, probe.err)
 	}
 }

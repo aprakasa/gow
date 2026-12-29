@@ -1067,3 +1067,23 @@ func extractBlock(content, header string) string {
 	}
 	return content[idx:]
 }
+
+func TestUserName(t *testing.T) {
+	if got := UserName("blog.test"); got != "site-blog-test" {
+		t.Errorf("UserName(blog.test) = %q", got)
+	}
+	seen := map[string]string{}
+	for _, d := range []string{
+		"a.b.com", "a-b.com", "a.b-com.id",
+		"a-very-long-subdomain.example.co.id", "a-very-long-subdomain.example.com",
+	} {
+		u := UserName(d)
+		if len(u) > 32 {
+			t.Errorf("UserName(%q) = %q exceeds the useradd limit", d, u)
+		}
+		if other, dup := seen[u]; dup {
+			t.Errorf("%s and %s share user %q", d, other, u)
+		}
+		seen[u] = d
+	}
+}

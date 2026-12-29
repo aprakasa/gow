@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -117,5 +118,32 @@ func TestWPCLI_ServiceFnsAreNil(t *testing.T) {
 	}
 	if c.MigrateFn != nil {
 		t.Error("WPCLI should not have MigrateFn")
+	}
+}
+
+func TestWPCommand(t *testing.T) {
+	name, args, err := WPCommand("site-a-com", "/var/www/a.com", false, "plugin", "list")
+	if err != nil {
+		t.Fatalf("WPCommand: %v", err)
+	}
+	got := name + " " + strings.Join(args, " ")
+	want := "setsid --wait runuser -u site-a-com -- env --chdir=/var/www/a.com HOME=/var/www/a.com " +
+		"/usr/local/bin/wp --path=/var/www/a.com/htdocs plugin list"
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+
+	name, args, err = WPCommand("site-a-com", "/var/www/a.com", true, "shell")
+	if err != nil {
+		t.Fatalf("WPCommand tty: %v", err)
+	}
+	if name != "runuser" || args[0] != "--pty" {
+		t.Errorf("interactive command should use a pty, got %s %v", name, args)
+	}
+
+	for _, user := range []string{"", "root"} {
+		if _, _, err := WPCommand(user, "/var/www/a.com", false, "plugin", "list"); err == nil {
+			t.Errorf("user %q: want error", user)
+		}
 	}
 }

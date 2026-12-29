@@ -2,6 +2,13 @@
 
 Run wp-cli scoped to a site's document root
 
+### Synopsis
+
+Run wp-cli scoped to a site's document root.
+
+Commands run as the site's system user, never as root. Relative file paths
+resolve against the site root (<web-root>/<domain>), not the current directory.
+
 ```
 gow site wp <domain> [-- <wp-cli args>...] [flags]
 ```

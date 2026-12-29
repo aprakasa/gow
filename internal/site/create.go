@@ -12,18 +12,9 @@ import (
 	"github.com/aprakasa/gow/internal/template"
 )
 
-// Create adds a new site to the state store, creates its document root
-// directory, and runs Reconcile to render its OLS config and reload the
-// server. It validates the preset before touching state so a bad request is
-// rejected early. When preset is "custom", custom must be non-nil with both
-// PHPMemoryMB and WorkerBudgetMB > 0.
-//
-// cacheMode controls LSCache wiring for WP sites: "lscache" (default) or
-// "none". For non-wp types it must be empty. The caller resolves the default.
-//
-// On failure after the state entry is added, every side effect (system user,
-// docroot, OLS vhost dir) is undone via a deferred rollback.
-func (m *Manager) Create(ctx context.Context, name, siteType, phpVersion, preset, cacheMode, multisite string, custom *state.CustomPreset) error {
+// ValidateCreate checks the arguments of Create without touching anything, so
+// callers can reject a bad request before removing a site they mean to replace.
+func ValidateCreate(name, siteType, preset, cacheMode, multisite string, custom *state.CustomPreset) error {
 	switch siteType {
 	case "html", "php", "wp":
 	default:
@@ -60,6 +51,24 @@ func (m *Manager) Create(ctx context.Context, name, siteType, phpVersion, preset
 		if _, err := allocator.LookupPreset(preset); err != nil {
 			return fmt.Errorf("site: create %s: %w", name, err)
 		}
+	}
+	return nil
+}
+
+// Create adds a new site to the state store, creates its document root
+// directory, and runs Reconcile to render its OLS config and reload the
+// server. It validates the preset before touching state so a bad request is
+// rejected early. When preset is "custom", custom must be non-nil with both
+// PHPMemoryMB and WorkerBudgetMB > 0.
+//
+// cacheMode controls LSCache wiring for WP sites: "lscache" (default) or
+// "none". For non-wp types it must be empty. The caller resolves the default.
+//
+// On failure after the state entry is added, every side effect (system user,
+// docroot, OLS vhost dir) is undone via a deferred rollback.
+func (m *Manager) Create(ctx context.Context, name, siteType, phpVersion, preset, cacheMode, multisite string, custom *state.CustomPreset) error {
+	if err := ValidateCreate(name, siteType, preset, cacheMode, multisite, custom); err != nil {
+		return err
 	}
 
 	site := state.Site{

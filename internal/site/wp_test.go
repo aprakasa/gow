@@ -9,10 +9,10 @@ import (
 	"github.com/aprakasa/gow/internal/state"
 )
 
-func TestWP_PrependsAllowRootAndPath(t *testing.T) {
+func TestWP_RunsAsSiteUserWithPath(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -24,13 +24,8 @@ func TestWP_PrependsAllowRootAndPath(t *testing.T) {
 		t.Fatalf("expected 1 wp call, got %d: %v", len(rr.commands), rr.commands)
 	}
 	cmd := rr.commands[0]
-	if cmd[0] != "wp" {
-		t.Errorf("expected wp binary, got %q", cmd[0])
-	}
+	assertNoRootWP(t, rr.commands, "site-user")
 	joined := strings.Join(cmd, " ")
-	if !strings.Contains(joined, "--allow-root") {
-		t.Errorf("expected --allow-root, got: %s", joined)
-	}
 	if !strings.Contains(joined, "--path=") {
 		t.Errorf("expected --path=, got: %s", joined)
 	}
@@ -42,7 +37,7 @@ func TestWP_PrependsAllowRootAndPath(t *testing.T) {
 func TestWP_PreservesUserArgsOrder(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", PHPVersion: "83", Preset: "standard"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "blog.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -74,7 +69,7 @@ func TestWP_PreservesUserArgsOrder(t *testing.T) {
 func TestWP_Multisite_DoesNotAutoInjectURL(t *testing.T) {
 	rr := &recordingRunner{}
 	m, _ := setupManagerWithRunner(t, rr)
-	if err := m.store.Add(state.Site{Name: "net.test", Type: "wp", PHPVersion: "83", Preset: "standard", Multisite: "subdirectory"}); err != nil {
+	if err := m.store.Add(state.Site{Name: "net.test", Type: "wp", UnixUser: "site-user", PHPVersion: "83", Preset: "standard", Multisite: "subdirectory"}); err != nil {
 		t.Fatalf("store.Add: %v", err)
 	}
 
@@ -108,5 +103,20 @@ func TestWP_HTMLSite_Errors(t *testing.T) {
 	err := m.WP(context.Background(), "static.test", nil, &bytes.Buffer{}, &bytes.Buffer{}, []string{"plugin", "list"})
 	if err == nil {
 		t.Fatal("expected error for html site")
+	}
+}
+
+func TestWP_SiteWithoutUser_Errors(t *testing.T) {
+	rr := &recordingRunner{}
+	m, _ := setupManagerWithRunner(t, rr)
+	if err := m.store.Add(state.Site{Name: "old.test", Type: "wp", PHPVersion: "83"}); err != nil {
+		t.Fatalf("store.Add: %v", err)
+	}
+	err := m.WP(context.Background(), "old.test", nil, &bytes.Buffer{}, &bytes.Buffer{}, []string{"plugin", "list"})
+	if err == nil || !strings.Contains(err.Error(), "--isolate") {
+		t.Fatalf("WP() = %v, want --isolate hint", err)
+	}
+	if len(rr.commands) != 0 {
+		t.Errorf("nothing should run, got %v", rr.commands)
 	}
 }

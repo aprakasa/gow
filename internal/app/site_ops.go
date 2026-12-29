@@ -44,7 +44,9 @@ func RunWP(cfg CLIConfig, domain string, args []string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	defer m.Close() //nolint:errcheck // lock release; Close always returns nil
+	// Release the state lock before handing over: `wp shell` can stay open for
+	// hours and would block every other gow command, scheduled backups included.
+	_ = m.Close()
 	return m.WP(d.Ctx, domain, d.Stdin, d.Stdout, d.Stderr, args)
 }
 
@@ -68,7 +70,8 @@ func RunLog(cfg CLIConfig, lf LogFlags, domain string, d Deps) error {
 	if err != nil {
 		return err
 	}
-	defer m.Close() //nolint:errcheck // lock release; Close always returns nil
+	// Release the state lock first: --follow runs until interrupted.
+	_ = m.Close()
 	return m.Log(d.Ctx, domain, mode, lines, lf.Follow, d.Stdout, d.Stderr)
 }
 

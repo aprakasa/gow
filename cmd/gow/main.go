@@ -204,8 +204,11 @@ func main() {
 	logCmd.Flags().IntVarP(&logFlags.Lines, "lines", "n", 100, "Number of lines from the end to show")
 
 	wpCmd := &cobra.Command{
-		Use:                "wp <domain> [-- <wp-cli args>...]",
-		Short:              "Run wp-cli scoped to a site's document root",
+		Use:   "wp <domain> [-- <wp-cli args>...]",
+		Short: "Run wp-cli scoped to a site's document root",
+		Long: "Run wp-cli scoped to a site's document root.\n\n" +
+			"Commands run as the site's system user, never as root. Relative file paths\n" +
+			"resolve against the site root (<web-root>/<domain>), not the current directory.",
 		Args:               cobra.MinimumNArgs(1),
 		DisableFlagParsing: true,
 		RunE: func(_ *cobra.Command, args []string) error {

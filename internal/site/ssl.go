@@ -42,8 +42,14 @@ func dnsCredsPath(provider string) string {
 // at /etc/gow/dns/<provider>.ini must exist with 0600 permissions before
 // calling; we fail fast with an actionable error otherwise.
 func (m *Manager) EnableSSL(ctx context.Context, name string, opts SSLOptions) error {
-	if _, ok := m.store.Find(name); !ok {
+	// Also the pre-mutation state used for rollback below.
+	prev, ok := m.store.Find(name)
+	if !ok {
 		return fmt.Errorf("site: ssl %s: not found", name)
+	}
+	if siteType(prev) == "wp" && prev.UnixUser == "" {
+		// Fail before requesting a certificate; WP-CLI would refuse later.
+		return fmt.Errorf("site: ssl %s: site has no dedicated system user; run: gow site update %s --isolate", name, name)
 	}
 	if opts.Wildcard && opts.DNS == "" {
 		return fmt.Errorf("site: ssl %s: --wildcard requires --dns <provider>", name)
@@ -63,6 +69,9 @@ func (m *Manager) EnableSSL(ctx context.Context, name string, opts SSLOptions) e
 		credsPath := dnsCredsPath(opts.DNS)
 		if _, err := os.Stat(credsPath); err != nil {
 			return fmt.Errorf("site: ssl %s: missing DNS credentials at %s (create it with 0600 perms; see docs)", name, credsPath)
+		}
+		if err := stack.EnsureCertbotDNSPlugin(ctx, m.runner, opts.DNS); err != nil {
+			return fmt.Errorf("site: ssl %s: %w", name, err)
 		}
 		if opts.DNS == "cloudflare" {
 			args = append(args, "--dns-cloudflare", "--dns-cloudflare-credentials", credsPath)
@@ -94,9 +103,6 @@ func (m *Manager) EnableSSL(ctx context.Context, name string, opts SSLOptions) e
 		}
 	}
 
-	// Save pre-mutation state for rollback.
-	prev, _ := m.store.Find(name)
-
 	committed := false
 	var rollbacks []func()
 	defer func() {
@@ -126,17 +132,14 @@ func (m *Manager) EnableSSL(ctx context.Context, name string, opts SSLOptions) e
 		})
 	})
 
-	docRoot := filepath.Join(m.webRoot, name, "htdocs")
-	if err := m.runner.Run(ctx, stack.WPCLIBinPath, "config", "set", "FORCE_SSL_ADMIN", "true",
-		"--type=constant", "--allow-root", "--path="+docRoot,
-	); err != nil {
-		return fmt.Errorf("site: ssl %s: set FORCE_SSL_ADMIN: %w", name, err)
-	}
-
-	if site, ok := m.store.Find(name); ok && (site.Type == "" || site.Type == "wp") {
-		if err := m.runner.Run(ctx, stack.WPCLIBinPath, "search-replace",
-			"http://"+name, "https://"+name,
-			"--all-tables", "--allow-root", "--path="+docRoot,
+	if siteType(prev) == "wp" {
+		if err := m.runWP(ctx, prev, "config", "set", "FORCE_SSL_ADMIN", "true",
+			"--type=constant",
+		); err != nil {
+			return fmt.Errorf("site: ssl %s: set FORCE_SSL_ADMIN: %w", name, err)
+		}
+		if err := m.runWP(ctx, prev, "search-replace",
+			"http://"+name, "https://"+name, "--all-tables",
 		); err != nil {
 			return fmt.Errorf("site: ssl %s: search-replace http→https: %w", name, err)
 		}
