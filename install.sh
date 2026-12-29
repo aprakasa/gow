@@ -212,6 +212,7 @@ _create_dirs() {
     fi
 
     _run "Creating $GOW_BACKUP_DIR" mkdir -p "$GOW_BACKUP_DIR"
+    chmod 0700 "$GOW_BACKUP_DIR"
     _run "Creating $GOW_LOG_DIR" mkdir -p "$GOW_LOG_DIR"
 }
 
